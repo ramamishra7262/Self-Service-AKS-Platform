@@ -1,0 +1,147 @@
+# ============================================================
+# Backstage Internal Developer Portal — Configuration
+# Self-Service AKS Platform
+# ============================================================
+app:
+  title: Company Developer Portal
+  baseUrl: https://portal.company.com
+
+organization:
+  name: Company Engineering
+
+backend:
+  baseUrl: https://portal.company.com
+  listen:
+    port: 7007
+  csp:
+    connect-src: ["'self'", 'http:', 'https:']
+  cors:
+    origin: https://portal.company.com
+    methods: [GET, HEAD, PATCH, POST, PUT, DELETE]
+    credentials: true
+  database:
+    client: pg
+    connection:
+      host: ${POSTGRES_HOST}
+      port: ${POSTGRES_PORT}
+      user: ${POSTGRES_USER}
+      password: ${POSTGRES_PASSWORD}
+  cache:
+    store: redis
+
+integrations:
+  github:
+    - host: github.com
+      token: ${GITHUB_TOKEN}
+  azure:
+    - host: dev.azure.com
+      token: ${AZURE_DEVOPS_TOKEN}
+
+proxy:
+  '/argocd/api':
+    target: https://argocd.dev.company.com/api/v1/
+    changeOrigin: true
+    headers:
+      Cookie:
+        $env: ARGOCD_AUTH_TOKEN
+  '/grafana/api':
+    target: https://grafana.dev.company.com
+    headers:
+      Authorization: Bearer ${GRAFANA_TOKEN}
+
+techdocs:
+  builder: 'local'
+  generator:
+    runIn: 'docker'
+  publisher:
+    type: 'azureBlobStorage'
+    azureBlobStorage:
+      containerName: techdocs
+      credentials:
+        accountName: ${AZURE_STORAGE_ACCOUNT}
+        accountKey: ${AZURE_STORAGE_KEY}
+
+auth:
+  providers:
+    microsoft:
+      development:
+        clientId: ${AZURE_CLIENT_ID}
+        clientSecret: ${AZURE_CLIENT_SECRET}
+        tenantId: ${AZURE_TENANT_ID}
+        signIn:
+          resolvers:
+            - resolver: emailMatchingUserEntityProfileEmail
+            - resolver: emailLocalPartMatchingUserEntityName
+
+catalog:
+  rules:
+    - allow: [Component, System, API, Resource, Location, Template, User, Group, Domain]
+  locations:
+    # Platform self-service templates
+    - type: url
+      target: https://github.com/your-org/self-service-aks-platform/blob/main/backstage/templates/new-application/template.yaml
+      rules:
+        - allow: [Template]
+
+    # Auto-discover all catalog-info.yaml in org
+    - type: github-discovery
+      target: https://github.com/your-org
+
+    # Platform components
+    - type: url
+      target: https://github.com/your-org/self-service-aks-platform/blob/main/backstage/catalog-info.yaml
+
+kubernetes:
+  serviceLocatorMethod:
+    type: 'multiTenant'
+  clusterLocatorMethods:
+    - type: 'config'
+      clusters:
+        - name: aks-dev-eastus
+          url: https://aks-dev-eastus-001.privatelink.eastus.azmk8s.io
+          authProvider: serviceAccount
+          serviceAccountToken: ${AKS_DEV_SA_TOKEN}
+          caData: ${AKS_DEV_CA_DATA}
+        - name: aks-prod-eastus
+          url: https://aks-prod-eastus-001.privatelink.eastus.azmk8s.io
+          authProvider: serviceAccount
+          serviceAccountToken: ${AKS_PROD_SA_TOKEN}
+          caData: ${AKS_PROD_CA_DATA}
+
+argocd:
+  username: backstage
+  password: ${ARGOCD_PASSWORD}
+  appLocatorMethods:
+    - type: 'config'
+      instances:
+        - name: dev
+          url: https://argocd.dev.company.com
+          token: ${ARGOCD_DEV_TOKEN}
+        - name: prod
+          url: https://argocd.prod.company.com
+          token: ${ARGOCD_PROD_TOKEN}
+
+costInsights:
+  engineerCostAggregationPeriod: P3M
+  products:
+    computeEngine:
+      name: AKS Compute
+      icon: compute
+    cloudStorage:
+      name: Azure Storage
+      icon: storage
+  metrics:
+    dailyCost:
+      title: Daily Cost
+      aggregation:
+        daily: 1
+        weekly: 7
+        monthly: 30
+    azureComputeCost:
+      title: AKS Compute Cost
+
+scaffolder:
+  defaultAuthor:
+    name: Platform Bot
+    email: platform-bot@company.com
+  defaultCommitMessage: "feat: scaffold new application [skip ci]"

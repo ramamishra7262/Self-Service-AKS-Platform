@@ -1,0 +1,235 @@
+# ============================================================
+# Backstage Software Template — New Application
+# Developers fill this form in the portal to onboard a new app
+# ============================================================
+apiVersion: scaffolder.backstage.io/v1beta3
+kind: Template
+metadata:
+  name: new-aks-application
+  title: New AKS Application
+  description: >
+    Onboard a new application to the Self-Service AKS Platform.
+    This template creates the application repository, configures
+    CI/CD, and registers the app in the service catalog.
+  tags:
+    - recommended
+    - aks
+    - kubernetes
+    - azure
+  annotations:
+    backstage.io/techdocs-ref: dir:.
+spec:
+  owner: platform-team
+  type: service
+
+  parameters:
+    - title: Application Details
+      required:
+        - appName
+        - team
+        - owner
+        - description
+        - language
+      properties:
+        appName:
+          title: Application Name
+          type: string
+          description: >
+            Lowercase, alphanumeric, hyphens only. Max 30 chars.
+            This becomes your namespace prefix (e.g., payment-api-dev).
+          pattern: '^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$'
+          ui:autofocus: true
+        team:
+          title: Team Name
+          type: string
+          description: Your team name (used for RBAC and cost allocation)
+          enum:
+            - payments-team
+            - identity-team
+            - orders-team
+            - notifications-team
+            - platform-team
+        owner:
+          title: Owner Email
+          type: string
+          format: email
+          description: Primary contact for this application (must be valid company email)
+        description:
+          title: Description
+          type: string
+          description: Brief description of what this application does
+          ui:widget: textarea
+        language:
+          title: Runtime Language
+          type: string
+          enum: [dotnet, java, python, nodejs, golang]
+          enumNames: [.NET 8, Java 21, Python 3.12, Node.js 20, Go 1.22]
+
+    - title: Runtime Configuration
+      properties:
+        cpu:
+          title: CPU Request
+          type: string
+          default: "250m"
+          enum: ["100m", "250m", "500m", "1000m", "2000m"]
+        memory:
+          title: Memory Request
+          type: string
+          default: "256Mi"
+          enum: ["128Mi", "256Mi", "512Mi", "1Gi", "2Gi", "4Gi"]
+        replicas:
+          title: Initial Replicas
+          type: integer
+          default: 2
+          minimum: 1
+          maximum: 10
+        enableIngress:
+          title: Enable HTTP Ingress
+          type: boolean
+          default: true
+        ingressHost:
+          title: Ingress Hostname
+          type: string
+          description: >
+            Leave blank to auto-generate: {appName}.dev.company.com
+        database:
+          title: Database Type
+          type: string
+          default: none
+          enum: [none, postgres, redis]
+          enumNames: [None, PostgreSQL, Redis]
+
+    - title: Environments
+      properties:
+        targetEnvironments:
+          title: Target Environments
+          type: array
+          items:
+            type: string
+            enum: [dev, qa, uat, prod]
+          default: [dev, qa]
+          uniqueItems: true
+          ui:widget: checkboxes
+
+    - title: Repository
+      required:
+        - repoName
+        - visibility
+      properties:
+        repoName:
+          title: Repository Name
+          type: string
+          default: ${{ parameters.appName }}
+        visibility:
+          title: Repository Visibility
+          type: string
+          enum: [private, internal]
+          default: private
+
+  steps:
+    - id: fetch-base-template
+      name: Fetch Application Template
+      action: fetch:template
+      input:
+        url: ./skeleton
+        values:
+          appName: ${{ parameters.appName }}
+          team: ${{ parameters.team }}
+          owner: ${{ parameters.owner }}
+          description: ${{ parameters.description }}
+          language: ${{ parameters.language }}
+          cpu: ${{ parameters.cpu }}
+          memory: ${{ parameters.memory }}
+          replicas: ${{ parameters.replicas }}
+          database: ${{ parameters.database }}
+          environments: ${{ parameters.targetEnvironments }}
+
+    - id: create-repo
+      name: Create GitHub Repository
+      action: github:repo:create
+      input:
+        repoUrl: github.com?repo=${{ parameters.repoName }}&owner=your-org
+        description: ${{ parameters.description }}
+        visibility: ${{ parameters.visibility }}
+        defaultBranch: main
+        requireCodeOwnerReviews: true
+        requiredStatusCheckContexts:
+          - "Build & Test"
+          - "Container Security Scan"
+          - "Helm Lint"
+
+    - id: push-files
+      name: Push Initial Files to Repository
+      action: github:repo:push
+      input:
+        repoUrl: github.com?repo=${{ parameters.repoName }}&owner=your-org
+        defaultBranch: main
+
+    - id: create-gitops-entry
+      name: Create GitOps Values File
+      action: github:file:create
+      input:
+        repoUrl: github.com?repo=gitops-repo&owner=your-org
+        path: environments/dev/apps/${{ parameters.appName }}/values.yaml
+        content: |
+          app:
+            name: ${{ parameters.appName }}
+            team: ${{ parameters.team }}
+            owner: ${{ parameters.owner }}
+            environment: dev
+          image:
+            repository: acrdeveastus001.azurecr.io/${{ parameters.appName }}
+            tag: "latest"
+          resources:
+            requests:
+              cpu: ${{ parameters.cpu }}
+              memory: ${{ parameters.memory }}
+            limits:
+              cpu: ${{ parameters.cpu | double * 4 }}
+              memory: ${{ parameters.memory | replace('Mi', '') | int * 2 }}Mi
+          replicaCount: ${{ parameters.replicas }}
+          ingress:
+            enabled: ${{ parameters.enableIngress }}
+            host: ${{ parameters.appName }}.dev.company.com
+            tls: true
+        message: "feat: onboard ${{ parameters.appName }} to dev [automated]"
+
+    - id: register-catalog
+      name: Register in Service Catalog
+      action: catalog:register
+      input:
+        repoContentsUrl: ${{ steps['create-repo'].output.repoContentsUrl }}
+        catalogInfoPath: /catalog-info.yaml
+
+    - id: create-ado-pipeline
+      name: Create Azure DevOps Pipeline
+      action: azure:pipeline:create
+      input:
+        organization: your-org
+        project: your-project
+        name: ${{ parameters.appName }}-ci-cd
+        repositoryId: ${{ steps['create-repo'].output.repositoryId }}
+        yamlPath: azure-pipelines.yml
+
+  output:
+    links:
+      - title: Repository
+        url: ${{ steps['create-repo'].output.remoteUrl }}
+      - title: Component in Catalog
+        icon: catalog
+        entityRef: ${{ steps['register-catalog'].output.entityRef }}
+      - title: Azure DevOps Pipeline
+        url: https://dev.azure.com/your-org/your-project/_build?definitionName=${{ parameters.appName }}-ci-cd
+    text:
+      - title: Next Steps
+        content: |
+          Your application **${{ parameters.appName }}** has been onboarded! 🎉
+
+          Next steps:
+          1. Clone your repository: `git clone https://github.com/your-org/${{ parameters.repoName }}.git`
+          2. Add your application code (Dockerfile is pre-configured)
+          3. Push to `main` — the CI/CD pipeline will automatically build, scan, and deploy to dev
+          4. Monitor your deployment in [ArgoCD](https://argocd.dev.company.com)
+          5. View metrics in [Grafana](https://grafana.dev.company.com)
+
+          Your application will be available at: https://${{ parameters.appName }}.dev.company.com

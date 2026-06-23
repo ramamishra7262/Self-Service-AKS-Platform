@@ -1,0 +1,99 @@
+# ============================================================
+# ArgoCD AppProject — Platform Team
+# Controls what the platform team can deploy and where
+# ============================================================
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  description: "Platform Engineering — core infrastructure components"
+
+  sourceRepos:
+    - "https://github.com/your-org/self-service-aks-platform.git"
+    - "https://kubernetes.github.io/ingress-nginx"
+    - "https://charts.jetstack.io"
+    - "https://prometheus-community.github.io/helm-charts"
+    - "https://grafana.github.io/helm-charts"
+    - "https://charts.external-secrets.io"
+    - "https://charts.crossplane.io/stable"
+    - "https://kedacore.github.io/charts"
+    - "https://argoproj.github.io/argo-helm"
+
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: "argocd"
+    - server: https://kubernetes.default.svc
+      namespace: "ingress-nginx"
+    - server: https://kubernetes.default.svc
+      namespace: "cert-manager"
+    - server: https://kubernetes.default.svc
+      namespace: "external-dns"
+    - server: https://kubernetes.default.svc
+      namespace: "monitoring"
+    - server: https://kubernetes.default.svc
+      namespace: "kube-system"
+    - server: https://kubernetes.default.svc
+      namespace: "keda"
+    - server: https://kubernetes.default.svc
+      namespace: "kyverno"
+    - server: https://kubernetes.default.svc
+      namespace: "platform-system"
+
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+    - group: "rbac.authorization.k8s.io"
+      kind: ClusterRole
+    - group: "rbac.authorization.k8s.io"
+      kind: ClusterRoleBinding
+    - group: "apiextensions.k8s.io"
+      kind: CustomResourceDefinition
+    - group: "admissionregistration.k8s.io"
+      kind: ValidatingWebhookConfiguration
+    - group: "admissionregistration.k8s.io"
+      kind: MutatingWebhookConfiguration
+    - group: "kyverno.io"
+      kind: ClusterPolicy
+    - group: "monitoring.coreos.com"
+      kind: PrometheusRule
+    - group: "cert-manager.io"
+      kind: ClusterIssuer
+    - group: "networking.k8s.io"
+      kind: IngressClass
+
+  namespaceResourceWhitelist:
+    - group: "*"
+      kind: "*"
+
+  roles:
+    - name: platform-admin
+      description: Full access for platform team
+      policies:
+        - p, proj:platform:platform-admin, applications, *, platform/*, allow
+      groups:
+        - platform-admins
+
+    - name: platform-readonly
+      description: Read-only access for audit
+      policies:
+        - p, proj:platform:platform-readonly, applications, get, platform/*, allow
+      groups:
+        - platform-readonly
+
+  syncWindows:
+    - kind: allow
+      schedule: "0 6 * * 1-5"    # Mon-Fri 06:00 UTC
+      duration: 12h
+      applications:
+        - "*"
+      manualSync: true
+    - kind: deny
+      schedule: "0 18 * * 5"     # Fri 18:00 UTC — freeze weekend
+      duration: 60h
+      applications:
+        - "*"
+      manualSync: false

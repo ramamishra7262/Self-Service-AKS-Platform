@@ -1,0 +1,80 @@
+# ============================================================
+# ArgoCD ApplicationSet — DEV Environment
+# Automatically creates an ArgoCD Application for every folder
+# in gitops/environments/dev/apps/ in the GitOps repo.
+#
+# Developers add a new folder with values.yaml → ArgoCD
+# automatically picks it up and deploys it.
+# ============================================================
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: dev-applications
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+
+  generators:
+    - git:
+        repoURL: https://github.com/your-org/gitops-repo.git
+        revision: HEAD
+        directories:
+          - path: "environments/dev/apps/*"
+
+  template:
+    metadata:
+      name: "{{.path.basename}}-dev"
+      namespace: argocd
+      labels:
+        environment: dev
+        managed-by: applicationset
+        app-name: "{{.path.basename}}"
+      annotations:
+        argocd.argoproj.io/sync-wave: "10"
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: applications
+      source:
+        repoURL: https://github.com/your-org/self-service-aks-platform.git
+        targetRevision: HEAD
+        path: charts/app-template
+        helm:
+          releaseName: "{{.path.basename}}-dev"
+          valueFiles:
+            - "$values/environments/dev/apps/{{.path.basename}}/values.yaml"
+      sources:
+        - repoURL: https://github.com/your-org/self-service-aks-platform.git
+          targetRevision: HEAD
+          path: charts/app-template
+          helm:
+            releaseName: "{{.path.basename}}-dev"
+        - repoURL: https://github.com/your-org/gitops-repo.git
+          targetRevision: HEAD
+          ref: values
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "{{.path.basename}}-dev"
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+          allowEmpty: false
+        syncOptions:
+          - CreateNamespace=true
+          - PrunePropagationPolicy=foreground
+          - ServerSideApply=true
+          - ApplyOutOfSyncOnly=true
+        retry:
+          limit: 5
+          backoff:
+            duration: 5s
+            factor: 2
+            maxDuration: 3m
+      revisionHistoryLimit: 3
+
+  syncPolicy:
+    # Prevent ApplicationSet from modifying Applications after creation
+    applicationsSync: create-update
+    preserveResourcesOnDeletion: false

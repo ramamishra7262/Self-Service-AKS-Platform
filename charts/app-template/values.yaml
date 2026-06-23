@@ -1,0 +1,263 @@
+# ============================================================
+# app-template — Default Values
+# All values can be overridden per application via ArgoCD
+# ============================================================
+
+# ─── Application Identity ────────────────────────────────────
+app:
+  name: ""           # Required: application name
+  team: ""           # Required: team name (used for RBAC + labels)
+  owner: ""          # Required: owner email
+  environment: dev   # Required: dev | qa | uat | prod
+
+# ─── Container Image ─────────────────────────────────────────
+image:
+  repository: ""     # Required: e.g. acrdeveastus001.azurecr.io/my-app
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+# ─── Runtime Resources ───────────────────────────────────────
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: 1000m
+    memory: 1Gi
+
+# ─── Replicas & Autoscaling ──────────────────────────────────
+replicaCount: 2
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  # KEDA ScaledObject or HPA
+  type: keda         # keda | hpa
+  triggers:
+    - type: cpu
+      metadata:
+        type: Utilization
+        value: "70"
+    - type: memory
+      metadata:
+        type: Utilization
+        value: "80"
+
+# ─── Pod Disruption Budget ───────────────────────────────────
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# ─── Service ─────────────────────────────────────────────────
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 8080
+  protocol: TCP
+  annotations: {}
+
+# ─── Ingress ─────────────────────────────────────────────────
+ingress:
+  enabled: false
+  className: nginx
+  host: ""           # e.g. my-app.dev.company.com
+  tls: true
+  clusterIssuer: letsencrypt-prod
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+
+# ─── Health Checks ───────────────────────────────────────────
+probes:
+  liveness:
+    httpGet:
+      path: /health/live
+      port: 8080
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    failureThreshold: 3
+    timeoutSeconds: 5
+  readiness:
+    httpGet:
+      path: /health/ready
+      port: 8080
+    initialDelaySeconds: 15
+    periodSeconds: 5
+    failureThreshold: 3
+    timeoutSeconds: 3
+  startup:
+    httpGet:
+      path: /health/live
+      port: 8080
+    failureThreshold: 30
+    periodSeconds: 10
+
+# ─── Environment Variables ───────────────────────────────────
+env: []
+# - name: DB_HOST
+#   value: postgres.company.com
+# - name: API_KEY
+#   valueFrom:
+#     secretKeyRef:
+#       name: my-app-secrets
+#       key: api-key
+
+envFrom: []
+
+# ─── Azure Key Vault Secret Injection ────────────────────────
+keyVault:
+  enabled: false
+  vaultName: ""      # e.g. kv-dev-eastus-001
+  tenantId: ""
+  clientId: ""       # Workload Identity managed identity client ID
+  secrets: []
+  # - secretName: my-app-db-password    # name in Key Vault
+  #   type: secret
+  #   alias: DB_PASSWORD                # env var name in pod
+
+# ─── Workload Identity ───────────────────────────────────────
+workloadIdentity:
+  enabled: true
+  clientId: ""       # Azure managed identity client ID
+
+# ─── Observability ───────────────────────────────────────────
+monitoring:
+  enabled: true
+  port: 8080
+  metricsPath: /metrics
+  serviceMonitor:
+    enabled: true
+    namespace: monitoring
+    interval: 30s
+    scrapeTimeout: 10s
+  grafanaDashboard:
+    enabled: true
+
+logging:
+  enabled: true
+  format: json       # json | text
+  level: info
+
+tracing:
+  enabled: true
+  otelEndpoint: "http://otel-collector:4317"
+
+# ─── Network Policy ──────────────────────────────────────────
+networkPolicy:
+  enabled: true
+  # Deny all ingress/egress by default; only allow what's listed
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: 8080
+  egress:
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - port: 443
+        - port: 80
+        - port: 5432   # postgres
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+
+# ─── Pod Security Context ────────────────────────────────────
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+# ─── Resource Quota (per namespace) ──────────────────────────
+resourceQuota:
+  enabled: true
+  hard:
+    requests.cpu: "8"
+    requests.memory: 16Gi
+    limits.cpu: "16"
+    limits.memory: 32Gi
+    pods: "20"
+    services: "10"
+    persistentvolumeclaims: "5"
+
+limitRange:
+  enabled: true
+  limits:
+    - type: Container
+      default:
+        cpu: 500m
+        memory: 512Mi
+      defaultRequest:
+        cpu: 100m
+        memory: 128Mi
+      max:
+        cpu: "4"
+        memory: 8Gi
+
+# ─── Scheduling ──────────────────────────────────────────────
+nodeSelector:
+  node-role: workload
+
+tolerations: []
+
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: "{{ .Values.app.name }}"
+          topologyKey: kubernetes.io/hostname
+
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: "{{ .Values.app.name }}"
+
+# ─── Volumes ─────────────────────────────────────────────────
+volumes: []
+volumeMounts: []
+
+# ─── Init Containers ─────────────────────────────────────────
+initContainers: []
+
+# ─── Extra Manifests ─────────────────────────────────────────
+extraManifests: []
+
+# ─── Image Pull Secrets ──────────────────────────────────────
+imagePullSecrets: []
+
+# ─── Service Account ─────────────────────────────────────────
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""

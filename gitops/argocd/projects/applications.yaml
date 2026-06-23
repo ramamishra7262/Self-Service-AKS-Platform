@@ -1,0 +1,96 @@
+# ============================================================
+# ArgoCD AppProject — Developer Applications
+# Scoped project for all self-service developer apps
+# ============================================================
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: applications
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  description: "Self-service developer applications"
+
+  sourceRepos:
+    - "https://github.com/your-org/*"
+    - "https://your-org.github.io/charts"
+
+  destinations:
+    # Allow deployment to any app namespace (pattern: <app>-<env>)
+    - server: https://kubernetes.default.svc
+      namespace: "*-dev"
+    - server: https://kubernetes.default.svc
+      namespace: "*-qa"
+    - server: https://kubernetes.default.svc
+      namespace: "*-uat"
+    - server: https://kubernetes.default.svc
+      namespace: "*-prod"
+
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+
+  namespaceResourceWhitelist:
+    - group: "apps"
+      kind: Deployment
+    - group: ""
+      kind: Service
+    - group: ""
+      kind: ServiceAccount
+    - group: ""
+      kind: ConfigMap
+    - group: ""
+      kind: ResourceQuota
+    - group: ""
+      kind: LimitRange
+    - group: "networking.k8s.io"
+      kind: Ingress
+    - group: "networking.k8s.io"
+      kind: NetworkPolicy
+    - group: "policy"
+      kind: PodDisruptionBudget
+    - group: "monitoring.coreos.com"
+      kind: ServiceMonitor
+    - group: "monitoring.coreos.com"
+      kind: PrometheusRule
+    - group: "keda.sh"
+      kind: ScaledObject
+    - group: "secrets-store.csi.x-k8s.io"
+      kind: SecretProviderClass
+    - group: "rbac.authorization.k8s.io"
+      kind: Role
+    - group: "rbac.authorization.k8s.io"
+      kind: RoleBinding
+
+  roles:
+    - name: developer
+      description: Developers can sync their applications
+      policies:
+        - p, proj:applications:developer, applications, get, applications/*, allow
+        - p, proj:applications:developer, applications, sync, applications/*, allow
+      groups:
+        - developers
+
+    - name: team-lead
+      description: Team leads can manage their team's applications
+      policies:
+        - p, proj:applications:team-lead, applications, *, applications/*, allow
+      groups:
+        - team-leads
+
+  syncWindows:
+    - kind: allow
+      schedule: "*/5 * * * *"   # dev/qa: anytime
+      duration: 5m
+      applications:
+        - "*-dev"
+        - "*-qa"
+      manualSync: true
+    - kind: allow
+      schedule: "0 10 * * 1-4"  # uat/prod: Mon-Thu 10:00 UTC only
+      duration: 2h
+      applications:
+        - "*-uat"
+        - "*-prod"
+      manualSync: true

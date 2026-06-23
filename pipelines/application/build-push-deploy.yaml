@@ -1,0 +1,250 @@
+# ============================================================
+# Azure DevOps Pipeline — Application CI/CD
+# Build → Security Scan → Push to ACR → GitOps Deploy
+#
+# Used by all developer applications via template reference.
+# Each app repo adds:
+#   - azure-pipelines.yml (calls this template)
+#   - Dockerfile
+# ============================================================
+trigger:
+  branches:
+    include:
+      - main
+      - release/*
+  tags:
+    include:
+      - "v*"
+
+pr:
+  branches:
+    include:
+      - main
+
+parameters:
+  - name: appName
+    type: string
+  - name: team
+    type: string
+  - name: acrName
+    type: string
+    default: acrdeveastus001
+  - name: dockerfilePath
+    type: string
+    default: Dockerfile
+  - name: environment
+    type: string
+    default: dev
+    values: [dev, qa, uat, prod]
+  - name: runIntegrationTests
+    type: boolean
+    default: false
+
+variables:
+  - group: acr-credentials
+  - group: platform-config
+  - name: IMAGE_NAME
+    value: "${{ parameters.acrName }}.azurecr.io/${{ parameters.appName }}"
+  - name: IMAGE_TAG
+    value: "$(Build.BuildId)-$(Build.SourceVersion:~8)"
+  - name: FULL_IMAGE
+    value: "$(IMAGE_NAME):$(IMAGE_TAG)"
+
+stages:
+  # ─────────────────────────────────────────────────────────
+  # Stage 1: Build & Test
+  # ─────────────────────────────────────────────────────────
+  - stage: Build
+    displayName: "Build & Test"
+    jobs:
+      - job: BuildAndTest
+        displayName: "Build, Lint, Unit Test"
+        pool:
+          vmImage: ubuntu-22.04
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          # ── Unit Tests ─────────────────────────────────
+          - script: |
+              # Placeholder — replace with language-specific test runner
+              echo "Running unit tests..."
+              # dotnet test, pytest, npm test, go test, etc.
+            displayName: "Unit Tests"
+
+          # ── Docker Build ───────────────────────────────
+          - task: Docker@2
+            displayName: "Docker Build"
+            inputs:
+              command: build
+              dockerfile: ${{ parameters.dockerfilePath }}
+              buildContext: "."
+              tags: |
+                $(FULL_IMAGE)
+                $(IMAGE_NAME):latest
+              arguments: >-
+                --build-arg BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+                --build-arg VCS_REF=$(Build.SourceVersion)
+                --build-arg VERSION=$(IMAGE_TAG)
+                --no-cache
+                --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                --label "org.opencontainers.image.revision=$(Build.SourceVersion)"
+                --label "org.opencontainers.image.source=$(Build.Repository.Uri)"
+                --label "com.company.team=${{ parameters.team }}"
+
+          # ── Container Security Scanning (Trivy) ────────
+          - script: |
+              curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin v0.50.1
+              trivy image \
+                --exit-code 0 \
+                --no-progress \
+                --severity HIGH,CRITICAL \
+                --format template \
+                --template "@/usr/local/share/trivy/templates/junit.tpl" \
+                --output $(Build.ArtifactStagingDirectory)/trivy-results.xml \
+                $(FULL_IMAGE)
+            displayName: "Container Security Scan (Trivy)"
+
+          - task: PublishTestResults@2
+            displayName: "Publish Trivy Results"
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: "$(Build.ArtifactStagingDirectory)/trivy-results.xml"
+              testRunTitle: "Container Security Scan - ${{ parameters.appName }}"
+            condition: always()
+
+          # ── Helm Lint ──────────────────────────────────
+          - script: |
+              curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+              helm lint charts/app-template/ \
+                --set app.name=${{ parameters.appName }} \
+                --set app.environment=${{ parameters.environment }} \
+                --set app.team=${{ parameters.team }} \
+                --set image.repository=$(IMAGE_NAME) \
+                --set image.tag=$(IMAGE_TAG)
+            displayName: "Helm Lint"
+            condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+
+  # ─────────────────────────────────────────────────────────
+  # Stage 2: Push to ACR
+  # ─────────────────────────────────────────────────────────
+  - stage: Push
+    displayName: "Push to ACR"
+    dependsOn: Build
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - job: Push
+        displayName: "Push Image"
+        pool:
+          vmImage: ubuntu-22.04
+        steps:
+          - checkout: self
+
+          - task: Docker@2
+            displayName: "Build & Push to ACR"
+            inputs:
+              command: buildAndPush
+              containerRegistry: "acr-service-connection"
+              repository: ${{ parameters.appName }}
+              dockerfile: ${{ parameters.dockerfilePath }}
+              tags: |
+                $(IMAGE_TAG)
+                latest
+
+          # Sign image with Notation (supply chain security)
+          - script: |
+              # Install notation
+              curl -Lo notation.tar.gz https://github.com/notaryproject/notation/releases/latest/download/notation_linux_amd64.tar.gz
+              tar xzf notation.tar.gz
+              sudo mv notation /usr/local/bin/
+
+              # Sign image (requires AKV signing key)
+              notation sign \
+                --key platform-signing-key \
+                $(FULL_IMAGE)
+            displayName: "Sign Container Image (Notation)"
+            condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+            continueOnError: true
+
+          - script: |
+              echo "##vso[task.setvariable variable=PUSHED_IMAGE;isOutput=true]$(FULL_IMAGE)"
+            name: setImageOutput
+            displayName: "Set Image Output Variable"
+
+  # ─────────────────────────────────────────────────────────
+  # Stage 3: GitOps Deploy
+  # Updates image tag in GitOps repo → ArgoCD picks it up
+  # ─────────────────────────────────────────────────────────
+  - stage: GitOpsDeploy
+    displayName: "GitOps Deploy → ${{ parameters.environment }}"
+    dependsOn: Push
+    condition: succeeded()
+    jobs:
+      - deployment: Deploy
+        displayName: "Update GitOps Repo"
+        pool:
+          vmImage: ubuntu-22.04
+        environment: "aks-${{ parameters.environment }}"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: git://your-org/gitops-repo@main
+                  persistCredentials: true
+                  path: gitops-repo
+
+                - script: |
+                    cd $(Agent.BuildDirectory)/gitops-repo
+
+                    # Update image tag using yq
+                    curl -L https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -o /usr/local/bin/yq
+                    chmod +x /usr/local/bin/yq
+
+                    VALUES_FILE="environments/${{ parameters.environment }}/apps/${{ parameters.appName }}/values.yaml"
+
+                    if [ -f "$VALUES_FILE" ]; then
+                      yq e '.image.tag = "${{ variables.IMAGE_TAG }}"' -i "$VALUES_FILE"
+                    else
+                      echo "Values file not found: $VALUES_FILE — skipping auto-update"
+                      exit 0
+                    fi
+
+                    git config user.email "platform-bot@company.com"
+                    git config user.name "Platform Bot"
+                    git add "$VALUES_FILE"
+                    git commit -m "chore(gitops): update ${{ parameters.appName }} image to $(IMAGE_TAG) [skip ci]
+
+                    App:         ${{ parameters.appName }}
+                    Environment: ${{ parameters.environment }}
+                    Image:       $(FULL_IMAGE)
+                    Build:       $(Build.BuildId)
+                    Author:      $(Build.RequestedFor)"
+
+                    git push origin main
+                  displayName: "Update Image Tag in GitOps Repo"
+
+                - script: |
+                    # Install ArgoCD CLI
+                    curl -sSL -o argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+                    chmod +x argocd && sudo mv argocd /usr/local/bin/
+
+                    # Login to ArgoCD
+                    argocd login $(ARGOCD_SERVER) \
+                      --auth-token $(ARGOCD_TOKEN) \
+                      --grpc-web \
+                      --insecure
+
+                    # Sync the application
+                    argocd app sync "${{ parameters.appName }}-${{ parameters.environment }}" \
+                      --prune \
+                      --timeout 300 \
+                      --retry-limit 3
+
+                    # Wait for healthy state
+                    argocd app wait "${{ parameters.appName }}-${{ parameters.environment }}" \
+                      --health \
+                      --timeout 300
+                  displayName: "Trigger ArgoCD Sync & Wait"
+                  env:
+                    ARGOCD_SERVER: $(ARGOCD_SERVER)
+                    ARGOCD_TOKEN: $(ARGOCD_TOKEN)

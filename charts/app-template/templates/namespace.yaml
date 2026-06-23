@@ -1,0 +1,15 @@
+{{- $ns := include "app-template.namespace" . -}}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns }}
+  labels:
+    {{- include "app-template.labels" . | nindent 4 }}
+    kubernetes.io/metadata.name: {{ $ns }}
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+  annotations:
+    platform.company.io/onboarded-at: {{ now | date "2006-01-02T15:04:05Z" | quote }}
+    platform.company.io/managed-by: self-service-operator

@@ -1,0 +1,103 @@
+# ============================================================
+# ArgoCD ApplicationSet — Multi-Environment Promotion
+# Uses Matrix generator: app list × environment list
+# Promotion flow: dev → qa → uat → prod
+# ============================================================
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: multi-env-applications
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+
+  generators:
+    - matrix:
+        generators:
+          # All registered applications
+          - list:
+              elements:
+                - app: payment-api
+                  team: payments
+                  chart_version: "1.5.0"
+                - app: user-service
+                  team: identity
+                  chart_version: "1.5.0"
+                - app: notification-service
+                  team: comms
+                  chart_version: "1.5.0"
+
+          # All environments with their config
+          - list:
+              elements:
+                - env: dev
+                  cluster: https://kubernetes.default.svc
+                  auto_sync: "true"
+                  wave: "10"
+                - env: qa
+                  cluster: https://kubernetes.default.svc
+                  auto_sync: "true"
+                  wave: "20"
+                - env: uat
+                  cluster: https://kubernetes.default.svc
+                  auto_sync: "false"
+                  wave: "30"
+                - env: prod
+                  cluster: https://prod-aks.company.com
+                  auto_sync: "false"
+                  wave: "40"
+
+  template:
+    metadata:
+      name: "{{.app}}-{{.env}}"
+      namespace: argocd
+      labels:
+        app-name: "{{.app}}"
+        environment: "{{.env}}"
+        team: "{{.team}}"
+      annotations:
+        argocd.argoproj.io/sync-wave: "{{.wave}}"
+        argocd.argoproj.io/manifest-generate-paths: >-
+          environments/{{.env}}/apps/{{.app}};charts/app-template
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: applications
+      sources:
+        - repoURL: https://github.com/your-org/self-service-aks-platform.git
+          targetRevision: HEAD
+          path: charts/app-template
+          helm:
+            releaseName: "{{.app}}-{{.env}}"
+            values: |
+              app:
+                name: {{.app}}
+                team: {{.team}}
+                environment: {{.env}}
+        - repoURL: https://github.com/your-org/gitops-repo.git
+          targetRevision: HEAD
+          ref: values
+          path: "environments/{{.env}}/apps/{{.app}}"
+      destination:
+        server: "{{.cluster}}"
+        namespace: "{{.app}}-{{.env}}"
+      syncPolicy:
+        automated:
+          prune: "{{eq .auto_sync \"true\"}}"
+          selfHeal: "{{eq .auto_sync \"true\"}}"
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true
+          - PrunePropagationPolicy=foreground
+        retry:
+          limit: 3
+          backoff:
+            duration: 10s
+            factor: 2
+            maxDuration: 5m
+      revisionHistoryLimit: 5
+
+  syncPolicy:
+    applicationsSync: create-update
+    preserveResourcesOnDeletion: false

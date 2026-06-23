@@ -1,0 +1,208 @@
+# ============================================================
+# Kyverno Admission Policies — Enterprise Security Controls
+# ============================================================
+
+# ── Policy 1: Require resource limits ─────────────────────────
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-resource-limits
+  annotations:
+    policies.kyverno.io/title: Require Resource Limits
+    policies.kyverno.io/category: Best Practices
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      All containers must define CPU and memory resource limits
+      to prevent resource exhaustion on nodes.
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: validate-limits
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+              namespaceSelector:
+                matchExpressions:
+                  - key: kubernetes.io/metadata.name
+                    operator: NotIn
+                    values: ["kube-system", "argocd", "monitoring", "cert-manager", "keda", "ingress-nginx", "kyverno"]
+      validate:
+        message: "Resource limits must be specified for all containers."
+        pattern:
+          spec:
+            containers:
+              - resources:
+                  limits:
+                    memory: "?*"
+                    cpu: "?*"
+---
+# ── Policy 2: Disallow latest image tag ───────────────────────
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-latest-tag
+  annotations:
+    policies.kyverno.io/title: Disallow Latest Tag
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      Prohibit the use of 'latest' image tag for production workloads.
+      Require explicit version tags for reproducible deployments.
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: require-image-tag
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaceSelector:
+                matchLabels:
+                  platform.company.io/environment: prod
+      validate:
+        message: "Image tag 'latest' is not allowed in production. Use an explicit version tag."
+        foreach:
+          - list: "request.object.spec.containers"
+            deny:
+              conditions:
+                any:
+                  - key: "{{element.image}}"
+                    operator: Equals
+                    value: "*:latest"
+                  - key: "{{element.image}}"
+                    operator: NotContains
+                    value: ":"
+---
+# ── Policy 3: Require approved image registry ─────────────────
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-approved-registry
+  annotations:
+    policies.kyverno.io/title: Require Approved Container Registry
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      All container images must be pulled from the approved
+      Azure Container Registry.
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: validate-registry
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaceSelector:
+                matchExpressions:
+                  - key: kubernetes.io/metadata.name
+                    operator: NotIn
+                    values: ["kube-system", "argocd", "monitoring", "cert-manager", "keda", "ingress-nginx", "kyverno", "platform-system"]
+      validate:
+        message: "Images must be pulled from acrdeveastus001.azurecr.io or acrprodeastus001.azurecr.io"
+        foreach:
+          - list: "request.object.spec.containers"
+            deny:
+              conditions:
+                all:
+                  - key: "{{element.image}}"
+                    operator: NotContains
+                    value: "azurecr.io"
+---
+# ── Policy 4: Require required labels ─────────────────────────
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-platform-labels
+  annotations:
+    policies.kyverno.io/title: Require Platform Labels
+    policies.kyverno.io/severity: low
+    policies.kyverno.io/description: >-
+      All workloads must have required platform labels for
+      cost allocation, ownership tracking, and observability.
+spec:
+  validationFailureAction: Warn
+  background: true
+  rules:
+    - name: require-labels
+      match:
+        any:
+          - resources:
+              kinds: [Deployment, StatefulSet, DaemonSet]
+              namespaceSelector:
+                matchExpressions:
+                  - key: kubernetes.io/metadata.name
+                    operator: NotIn
+                    values: ["kube-system", "argocd", "monitoring", "cert-manager", "keda", "ingress-nginx"]
+      validate:
+        message: "Required platform labels missing: app.kubernetes.io/name, platform.company.io/team, platform.company.io/owner"
+        pattern:
+          metadata:
+            labels:
+              app.kubernetes.io/name: "?*"
+              platform.company.io/team: "?*"
+              platform.company.io/owner: "?*"
+---
+# ── Policy 5: Disallow privileged containers ──────────────────
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-privileged-containers
+  annotations:
+    policies.kyverno.io/title: Disallow Privileged Containers
+    policies.kyverno.io/category: Pod Security Standards (Restricted)
+    policies.kyverno.io/severity: high
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: deny-privileged
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaceSelector:
+                matchExpressions:
+                  - key: kubernetes.io/metadata.name
+                    operator: NotIn
+                    values: ["kube-system"]
+      validate:
+        message: "Privileged containers are not allowed."
+        pattern:
+          spec:
+            =(initContainers):
+              - =(securityContext):
+                  =(privileged): "false"
+            containers:
+              - =(securityContext):
+                  =(privileged): "false"
+---
+# ── Policy 6: Auto-add monitoring labels (mutation) ───────────
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: add-monitoring-labels
+  annotations:
+    policies.kyverno.io/title: Add Monitoring Labels
+    policies.kyverno.io/category: Platform Automation
+    policies.kyverno.io/severity: low
+spec:
+  rules:
+    - name: add-prometheus-scrape
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaceSelector:
+                matchLabels:
+                  platform.company.io/managed: "true"
+      mutate:
+        patchStrategicMerge:
+          metadata:
+            annotations:
+              +(prometheus.io/scrape): "true"
+              +(prometheus.io/port): "8080"
+              +(prometheus.io/path): "/metrics"

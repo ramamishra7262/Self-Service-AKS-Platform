@@ -1,0 +1,229 @@
+# ============================================================
+# Azure DevOps Pipeline — Terraform Validate, Plan, Apply
+# Triggered on PR (validate+plan) and merge to main (apply)
+# ============================================================
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - terraform/**
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - terraform/**
+
+variables:
+  - group: terraform-secrets          # Contains: ARM_CLIENT_ID, ARM_CLIENT_SECRET, ARM_TENANT_ID, ARM_SUBSCRIPTION_ID
+  - group: platform-config            # Contains: TF_BACKEND_RG, TF_BACKEND_SA, TF_BACKEND_CONTAINER
+  - name: TF_VERSION
+    value: "1.7.4"
+  - name: TF_DIR
+    value: "terraform/environments/$(ENVIRONMENT)"
+  - name: ENVIRONMENT
+    value: $[coalesce(variables['ENVIRONMENT_OVERRIDE'], 'dev')]
+
+stages:
+  # ─────────────────────────────────────────────────────────
+  # Stage 1: Validate — runs on PR and push
+  # ─────────────────────────────────────────────────────────
+  - stage: TerraformValidate
+    displayName: "Terraform Validate"
+    jobs:
+      - job: Validate
+        displayName: "Validate & Format Check"
+        pool:
+          vmImage: ubuntu-22.04
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - task: TerraformInstaller@1
+            displayName: "Install Terraform $(TF_VERSION)"
+            inputs:
+              terraformVersion: $(TF_VERSION)
+
+          - script: |
+              terraform fmt -check -recursive -diff terraform/
+            displayName: "Terraform Format Check"
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Init"
+            inputs:
+              provider: azurerm
+              command: init
+              workingDirectory: $(TF_DIR)
+              backendServiceArm: "azure-service-connection"
+              backendAzureRmResourceGroupName: $(TF_BACKEND_RG)
+              backendAzureRmStorageAccountName: $(TF_BACKEND_SA)
+              backendAzureRmContainerName: $(TF_BACKEND_CONTAINER)
+              backendAzureRmKey: "aks-platform/$(ENVIRONMENT).tfstate"
+            env:
+              ARM_CLIENT_ID: $(ARM_CLIENT_ID)
+              ARM_CLIENT_SECRET: $(ARM_CLIENT_SECRET)
+              ARM_TENANT_ID: $(ARM_TENANT_ID)
+              ARM_SUBSCRIPTION_ID: $(ARM_SUBSCRIPTION_ID)
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Validate"
+            inputs:
+              provider: azurerm
+              command: validate
+              workingDirectory: $(TF_DIR)
+
+          - script: |
+              pip install checkov --break-system-packages
+              checkov -d terraform/ \
+                --framework terraform \
+                --compact \
+                --output junitxml \
+                --output-file-path $(Build.ArtifactStagingDirectory)/checkov-results.xml \
+                --soft-fail \
+                --skip-check CKV_AZURE_131,CKV2_AZURE_1
+            displayName: "Security Scan (Checkov)"
+
+          - task: PublishTestResults@2
+            displayName: "Publish Checkov Results"
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: "$(Build.ArtifactStagingDirectory)/checkov-results.xml"
+              testRunTitle: "Terraform Security Scan"
+            condition: always()
+
+  # ─────────────────────────────────────────────────────────
+  # Stage 2: Plan — runs on PR
+  # ─────────────────────────────────────────────────────────
+  - stage: TerraformPlan
+    displayName: "Terraform Plan"
+    dependsOn: TerraformValidate
+    condition: succeeded()
+    jobs:
+      - job: Plan
+        displayName: "Plan $(ENVIRONMENT)"
+        pool:
+          vmImage: ubuntu-22.04
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: $(TF_VERSION)
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Init"
+            inputs:
+              provider: azurerm
+              command: init
+              workingDirectory: $(TF_DIR)
+              backendServiceArm: "azure-service-connection"
+              backendAzureRmResourceGroupName: $(TF_BACKEND_RG)
+              backendAzureRmStorageAccountName: $(TF_BACKEND_SA)
+              backendAzureRmContainerName: $(TF_BACKEND_CONTAINER)
+              backendAzureRmKey: "aks-platform/$(ENVIRONMENT).tfstate"
+            env:
+              ARM_CLIENT_ID: $(ARM_CLIENT_ID)
+              ARM_CLIENT_SECRET: $(ARM_CLIENT_SECRET)
+              ARM_TENANT_ID: $(ARM_TENANT_ID)
+              ARM_SUBSCRIPTION_ID: $(ARM_SUBSCRIPTION_ID)
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Plan"
+            inputs:
+              provider: azurerm
+              command: plan
+              workingDirectory: $(TF_DIR)
+              commandOptions: >-
+                -var-file="terraform.tfvars"
+                -var="subscription_id=$(ARM_SUBSCRIPTION_ID)"
+                -var="tenant_id=$(ARM_TENANT_ID)"
+                -out=$(Build.ArtifactStagingDirectory)/tfplan
+              environmentServiceNameAzureRM: "azure-service-connection"
+            env:
+              ARM_CLIENT_ID: $(ARM_CLIENT_ID)
+              ARM_CLIENT_SECRET: $(ARM_CLIENT_SECRET)
+              ARM_TENANT_ID: $(ARM_TENANT_ID)
+              ARM_SUBSCRIPTION_ID: $(ARM_SUBSCRIPTION_ID)
+
+          # Save plan for Apply stage
+          - publish: $(Build.ArtifactStagingDirectory)/tfplan
+            artifact: terraform-plan-$(ENVIRONMENT)
+            displayName: "Publish Terraform Plan"
+
+          # Comment plan output on PR
+          - script: |
+              terraform -chdir=$(TF_DIR) show -no-color \
+                $(Build.ArtifactStagingDirectory)/tfplan \
+                > $(Build.ArtifactStagingDirectory)/plan.txt
+              cat $(Build.ArtifactStagingDirectory)/plan.txt
+            displayName: "Show Plan Output"
+
+  # ─────────────────────────────────────────────────────────
+  # Stage 3: Apply — runs on merge to main only
+  # Requires manual approval gate for uat/prod
+  # ─────────────────────────────────────────────────────────
+  - stage: TerraformApply
+    displayName: "Terraform Apply ($(ENVIRONMENT))"
+    dependsOn: TerraformPlan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: Apply
+        displayName: "Apply to $(ENVIRONMENT)"
+        pool:
+          vmImage: ubuntu-22.04
+        environment: "terraform-$(ENVIRONMENT)"   # Has approval gate in ADO for uat/prod
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: TerraformInstaller@1
+                  inputs:
+                    terraformVersion: $(TF_VERSION)
+
+                - download: current
+                  artifact: terraform-plan-$(ENVIRONMENT)
+                  displayName: "Download Terraform Plan"
+
+                - task: TerraformTaskV4@4
+                  displayName: "Terraform Init"
+                  inputs:
+                    provider: azurerm
+                    command: init
+                    workingDirectory: $(TF_DIR)
+                    backendServiceArm: "azure-service-connection"
+                    backendAzureRmResourceGroupName: $(TF_BACKEND_RG)
+                    backendAzureRmStorageAccountName: $(TF_BACKEND_SA)
+                    backendAzureRmContainerName: $(TF_BACKEND_CONTAINER)
+                    backendAzureRmKey: "aks-platform/$(ENVIRONMENT).tfstate"
+                  env:
+                    ARM_CLIENT_ID: $(ARM_CLIENT_ID)
+                    ARM_CLIENT_SECRET: $(ARM_CLIENT_SECRET)
+                    ARM_TENANT_ID: $(ARM_TENANT_ID)
+                    ARM_SUBSCRIPTION_ID: $(ARM_SUBSCRIPTION_ID)
+
+                - task: TerraformTaskV4@4
+                  displayName: "Terraform Apply"
+                  inputs:
+                    provider: azurerm
+                    command: apply
+                    workingDirectory: $(TF_DIR)
+                    commandOptions: >-
+                      $(Pipeline.Workspace)/terraform-plan-$(ENVIRONMENT)/tfplan
+                    environmentServiceNameAzureRM: "azure-service-connection"
+                  env:
+                    ARM_CLIENT_ID: $(ARM_CLIENT_ID)
+                    ARM_CLIENT_SECRET: $(ARM_CLIENT_SECRET)
+                    ARM_TENANT_ID: $(ARM_TENANT_ID)
+                    ARM_SUBSCRIPTION_ID: $(ARM_SUBSCRIPTION_ID)
+
+                - script: |
+                    echo "##[section]Terraform Apply Complete"
+                    echo "Environment: $(ENVIRONMENT)"
+                    echo "Applied at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                  displayName: "Apply Summary"
